@@ -1,0 +1,23 @@
+name: Build exe
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Publish to Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          exe=target/release/fragwin.exe
+          gh release create latest "$exe" --title "fragwin (latest)" --notes "Download fragwin.exe below." \
+            || gh release upload latest "$exe" --clobber
