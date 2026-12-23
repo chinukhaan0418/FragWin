@@ -23,14 +23,12 @@ const TASKBAR: usize = 3;
 const AUTOSTART: usize = 4;
 const LOCK: usize = 5;
 const EXIT: usize = 6;
-const FADE: usize = 7;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 #[derive(Default)]
 struct App {
     video: String,
     clear_taskbar: bool,
-    fade_taskbar: bool,
     screens: Vec<Screen>,
     monitors: Vec<RECT>,
 }
@@ -39,8 +37,8 @@ struct App {
 struct Screen {
     area: RECT,
     wall: HWND,
-    player: IMFPMediaPlayer,
-    paused: bool,
+    /// None while the screen is covered, to free the video's memory.
+    player: Option<IMFPMediaPlayer>,
 }
 
 thread_local!(static APP: RefCell<App> = RefCell::default());
@@ -52,7 +50,7 @@ fn config_path() -> PathBuf {
 }
 
 fn save(app: &App) {
-    let _ = std::fs::write(config_path(), format!("{}\n{}\n{}\n", app.video, app.clear_taskbar as u8, app.fade_taskbar as u8));
+    let _ = std::fs::write(config_path(), format!("{}\n{}\n", app.video, app.clear_taskbar as u8));
 }
 
 fn load(app: &mut App) {
@@ -60,7 +58,11 @@ fn load(app: &mut App) {
     let mut lines = text.lines();
     app.video = lines.next().unwrap_or("").to_string();
     app.clear_taskbar = lines.next() == Some("1");
-    app.fade_taskbar = lines.next() == Some("1");
+    // Older versions could fade the taskbar; put it back to solid once.
+    if lines.next() == Some("1") {
+        unsafe { unfade_taskbar() };
+        save(app);
+    }
 }
 
 // ---------- wallpaper ----------
@@ -122,7 +124,7 @@ unsafe fn monitors() -> Vec<RECT> {
 
 unsafe fn close_screens(app: &mut App) {
     for screen in app.screens.drain(..) {
-        let _ = screen.player.Shutdown();
+        if let Some(player) = screen.player { let _ = player.Shutdown(); }
         let _ = DestroyWindow(screen.wall);
     }
 }
@@ -140,16 +142,19 @@ unsafe fn start_video(app: &mut App) {
     let url = HSTRING::from(app.video.as_str());
     for area in app.monitors.clone() {
         let Some(wall) = create_wall(area) else { continue };
-        let mut player = None;
-        let made = MFPCreateMediaPlayer(&url, true, MFP_OPTION_NONE, None, Some(wall), Some(&mut player));
-        match player {
-            Some(player) if made.is_ok() => {
-                let _ = player.SetMute(true);
-                app.screens.push(Screen { area, wall, player, paused: false });
-            }
-            _ => { let _ = DestroyWindow(wall); }
+        match make_player(&url, wall) {
+            Some(player) => app.screens.push(Screen { area, wall, player: Some(player) }),
+            None => { let _ = DestroyWindow(wall); }
         }
     }
+}
+
+unsafe fn make_player(url: &HSTRING, wall: HWND) -> Option<IMFPMediaPlayer> {
+    let mut player = None;
+    MFPCreateMediaPlayer(url, true, MFP_OPTION_NONE, None, Some(wall), Some(&mut player)).ok()?;
+    let player = player?;
+    let _ = player.SetMute(true);
+    Some(player)
 }
 
 /// The monitor that another program covers completely, so its video can pause.
@@ -180,12 +185,21 @@ unsafe fn tick_video(app: &mut App) {
     }
     let covered = covered_monitor();
     for screen in &mut app.screens {
-        let hide = covered == Some(screen.area);
-        if hide != screen.paused {
-            let _ = if hide { screen.player.Pause() } else { screen.player.Play() };
-            screen.paused = hide;
-        } else if !hide && screen.player.GetState() == Ok(MFP_MEDIAPLAYER_STATE_STOPPED) {
-            let _ = screen.player.Play(); // loop
+        if covered == Some(screen.area) {
+            // Covered: unload the video completely.
+            if let Some(player) = screen.player.take() {
+                let _ = player.Shutdown();
+                let _ = ShowWindow(screen.wall, SW_HIDE);
+            }
+        } else if let Some(player) = &screen.player {
+            // Fill the whole screen: no black bars around the video.
+            let _ = player.SetAspectRatioMode(MFVideoARMode_None.0 as u32);
+            if player.GetState() == Ok(MFP_MEDIAPLAYER_STATE_STOPPED) {
+                let _ = player.Play(); // loop
+            }
+        } else {
+            let _ = ShowWindow(screen.wall, SW_SHOWNA);
+            screen.player = make_player(&HSTRING::from(app.video.as_str()), screen.wall);
         }
     }
 }
@@ -212,19 +226,17 @@ unsafe fn set_taskbar(clear: bool) {
     }
 }
 
-/// Fades the whole taskbar, icons included. Works where the call above is ignored.
-unsafe fn fade_taskbar(fade: bool) {
-    let apply = |bar: HWND| {
+/// Undoes the old fade, so the taskbar icons are fully solid again.
+unsafe fn unfade_taskbar() {
+    let restore = |bar: HWND| {
         let style = GetWindowLongPtrW(bar, GWL_EXSTYLE);
-        if fade {
-            SetWindowLongPtrW(bar, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
-        }
-        let _ = SetLayeredWindowAttributes(bar, COLORREF(0), if fade { 180 } else { 255 }, LWA_ALPHA);
+        let _ = SetLayeredWindowAttributes(bar, COLORREF(0), 255, LWA_ALPHA);
+        SetWindowLongPtrW(bar, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
     };
-    if let Ok(bar) = FindWindowW(w!("Shell_TrayWnd"), None) { apply(bar); }
+    if let Ok(bar) = FindWindowW(w!("Shell_TrayWnd"), None) { restore(bar); }
     let mut previous = None;
     while let Ok(bar) = FindWindowExW(None, previous, w!("Shell_SecondaryTrayWnd"), None) {
-        apply(bar);
+        restore(bar);
         previous = Some(bar);
     }
 }
@@ -283,14 +295,13 @@ unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
 
 unsafe fn show_menu(hwnd: HWND) {
     // Copy state first: the menu runs its own message loop.
-    let (clear, fade) = APP.with_borrow(|a| (a.clear_taskbar, a.fade_taskbar));
+    let clear = APP.with_borrow(|a| a.clear_taskbar);
     let Ok(menu) = CreatePopupMenu() else { return };
     let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
     let _ = AppendMenuW(menu, MF_STRING, CHOOSE, w!("Choose video wallpaper..."));
     let _ = AppendMenuW(menu, MF_STRING, STOP, w!("Stop video wallpaper"));
     let _ = AppendMenuW(menu, MF_STRING, LOCK, w!("Set lock screen picture..."));
     let _ = AppendMenuW(menu, MF_STRING | check(clear), TASKBAR, w!("Transparent taskbar"));
-    let _ = AppendMenuW(menu, MF_STRING | check(fade), FADE, w!("See-through taskbar (icons fade too)"));
     let _ = AppendMenuW(menu, MF_STRING | check(autostart_on()), AUTOSTART, w!("Start with Windows"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, EXIT, w!("Exit"));
@@ -323,11 +334,6 @@ unsafe fn show_menu(hwnd: HWND) {
             save(a);
             set_taskbar(a.clear_taskbar);
         }),
-        FADE => APP.with_borrow_mut(|a| {
-            a.fade_taskbar = !a.fade_taskbar;
-            save(a);
-            fade_taskbar(a.fade_taskbar);
-        }),
         AUTOSTART => toggle_autostart(),
         EXIT => { let _ = DestroyWindow(hwnd); }
         _ => {}
@@ -343,7 +349,6 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER => APP.with(|a| {
             if let Ok(mut a) = a.try_borrow_mut() {
                 if a.clear_taskbar { set_taskbar(true); }
-                if a.fade_taskbar { fade_taskbar(true); }
                 tick_video(&mut a);
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &tray_data(hwnd))
                     .as_bool() || Shell_NotifyIconW(NIM_ADD, &tray_data(hwnd)).as_bool();
@@ -352,7 +357,6 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_DESTROY => {
             APP.with_borrow_mut(|a| {
                 if a.clear_taskbar { set_taskbar(false); }
-                if a.fade_taskbar { fade_taskbar(false); }
                 stop_video(a);
             });
             let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));

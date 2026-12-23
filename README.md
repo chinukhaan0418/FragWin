@@ -4,7 +4,7 @@ A tiny Windows tray app: video wallpaper and a transparent taskbar.
 
 ## Features
 - Muted, looping video wallpaper behind your desktop icons (primary monitor). MP4 (H.264) works best.
-- Pauses while a maximized or fullscreen program is in front.
+- Unloads the video while a maximized or fullscreen program is in front, to save memory.
 - Transparent taskbar.
 - Start with Windows.
 - Set a still picture as the lock screen.
