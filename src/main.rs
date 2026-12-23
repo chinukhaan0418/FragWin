@@ -10,7 +10,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::*;
@@ -31,6 +31,10 @@ struct App {
     clear_taskbar: bool,
     screens: Vec<Screen>,
     monitors: Vec<RECT>,
+    /// Exists while the taskbar should be clear; tap.dll watches for it.
+    clear_event: Option<HANDLE>,
+    /// The Explorer taskbar thread that already has tap.dll.
+    hooked: u32,
 }
 
 /// One wallpaper window and player per monitor.
@@ -226,6 +230,38 @@ unsafe fn set_taskbar(clear: bool) {
     }
 }
 
+/// Built from tap.cpp before `cargo build`.
+const TAP: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tap.dll"));
+
+/// Loads tap.dll into Explorer, which is what Windows 11 needs.
+unsafe fn inject(thread: u32, bar: HWND) -> Option<()> {
+    let path = config_path().with_file_name(format!("tap-{}.dll", TAP.len()));
+    if !path.exists() { std::fs::write(&path, TAP).ok()?; }
+    let module = LoadLibraryW(&HSTRING::from(path.as_os_str())).ok()?;
+    let proc = GetProcAddress(module, s!("FragHook"))?;
+    type Hook = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
+    let proc: Hook = std::mem::transmute(proc);
+    let hook = SetWindowsHookExW(WH_CALLWNDPROC, Some(proc), Some(module.into()), thread).ok()?;
+    SendMessageTimeoutW(bar, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 1000, None);
+    let _ = UnhookWindowsHookEx(hook);
+    Some(())
+}
+
+unsafe fn update_taskbar(app: &mut App) {
+    set_taskbar(app.clear_taskbar);
+    if !app.clear_taskbar {
+        if let Some(event) = app.clear_event.take() { let _ = CloseHandle(event); }
+        return;
+    }
+    if app.clear_event.is_none() {
+        app.clear_event = CreateEventW(None, true, false, w!("fragwin-clear")).ok();
+    }
+    if let Ok(bar) = FindWindowW(w!("Shell_TrayWnd"), None) {
+        let thread = GetWindowThreadProcessId(bar, None);
+        if thread != app.hooked && inject(thread, bar).is_some() { app.hooked = thread; }
+    }
+}
+
 /// Undoes the old fade, so the taskbar icons are fully solid again.
 unsafe fn unfade_taskbar() {
     let restore = |bar: HWND| {
@@ -332,7 +368,7 @@ unsafe fn show_menu(hwnd: HWND) {
         TASKBAR => APP.with_borrow_mut(|a| {
             a.clear_taskbar = !a.clear_taskbar;
             save(a);
-            set_taskbar(a.clear_taskbar);
+            update_taskbar(a);
         }),
         AUTOSTART => toggle_autostart(),
         EXIT => { let _ = DestroyWindow(hwnd); }
@@ -348,7 +384,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_TIMER => APP.with(|a| {
             if let Ok(mut a) = a.try_borrow_mut() {
-                if a.clear_taskbar { set_taskbar(true); }
+                if a.clear_taskbar { update_taskbar(&mut a); }
                 tick_video(&mut a);
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &tray_data(hwnd))
                     .as_bool() || Shell_NotifyIconW(NIM_ADD, &tray_data(hwnd)).as_bool();
@@ -390,7 +426,7 @@ fn main() -> windows::core::Result<()> {
         let _ = Shell_NotifyIconW(NIM_ADD, &tray_data(hwnd));
         APP.with_borrow_mut(|a| {
             load(a);
-            if a.clear_taskbar { set_taskbar(true); }
+            if a.clear_taskbar { update_taskbar(a); }
             start_video(a);
         });
         SetTimer(Some(hwnd), 1, 300, None);
