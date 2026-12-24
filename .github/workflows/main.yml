@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
-      - run: cl /nologo /std:c++17 /EHsc /O1 /MT /LD tap.cpp /link /OUT:tap.dll ole32.lib oleaut32.lib user32.lib windowsapp.lib
+      - run: cl /nologo /std:c++20 /EHsc /O1 /MT /LD tap.cpp /link /OUT:tap.dll ole32.lib oleaut32.lib user32.lib windowsapp.lib
       - run: cargo build --release
         env:
           RUSTFLAGS: -C target-feature=+crt-static
