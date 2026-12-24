@@ -1,31 +1,40 @@
-# fragwin
+# LiveWall
 
-A tiny Windows tray app: video wallpaper and a transparent taskbar.
-
-## Features
-- Muted, looping video wallpaper behind your desktop icons (primary monitor). MP4 (H.264) works best.
-- Unloads the video while a maximized or fullscreen program is in front, to save memory.
-- Transparent taskbar.
-- Start with Windows.
-- Set a still picture as the lock screen.
-
-## Use
-Run `fragwin.exe`, then click its tray icon (near the clock, possibly under the ^ arrow).
-Put the exe in a permanent folder before turning on **Start with Windows**.
-
-## Limits
-- Windows doesn't let normal apps play video on the lock or sign-in screen, so only a still picture is possible there.
-- On Windows 11 the transparent taskbar loads a small DLL into Explorer. A Windows update can break it, and antivirus may flag it.
-- The exe isn't code-signed, so SmartScreen may warn you.
+Tiny Rust live-wallpaper app for Windows. No installer, one `.exe`.
 
 ## Download
-**[Download fragwin.exe](../../releases/latest/download/fragwin.exe)**
 
-The link works after the first "Build exe" run in the Actions tab finishes.
+Grab `livewall.exe` from the [latest release](../../releases/latest).
 
-## Build
-In an x64 Visual Studio developer prompt:
+## Use
 
-`cl /std:c++17 /EHsc /O1 /MT /LD tap.cpp /link /OUT:tap.dll ole32.lib oleaut32.lib user32.lib windowsapp.lib`
+- Double-click `livewall.exe`. With no image chosen yet it shows a placeholder gradient.
+- Right-click the tray icon (bottom-right, near the clock) to:
+  - **Choose image/GIF...** — pick a `.gif`, `.png`, `.jpg`/`.jpeg` or `.bmp` to use as your wallpaper (GIFs animate).
+  - **Enable start with Windows** — runs automatically the moment you log in (Task Scheduler, "At log on").
+  - **Exit**.
+- Your choice is remembered (`%APPDATA%\livewall.cfg`) and reloaded next launch.
+- Also makes the taskbar transparent/blurred on launch.
 
-`cargo build --release`
+Command line:
+
+```
+livewall.exe path\to\file.gif   # run with a specific file
+livewall.exe --install          # just register the startup task, don't run
+livewall.exe --uninstall        # remove the startup task
+```
+
+## Known limits
+
+- Video files (mp4) are not supported yet — GIF or a static image only.
+- Transparent taskbar uses an undocumented Windows API (`SetWindowCompositionAttribute`); a future Windows update could break it.
+- Windows cannot run a full desktop wallpaper before you log in (there's no desktop session yet) — it starts the instant you log in instead.
+- Tested via CI build only; multi-monitor setups use the combined virtual screen and stretch the image to fill it.
+
+## Build locally (on Windows)
+
+```
+cargo build --release
+```
+
+Binary lands at `target/release/livewall.exe`.
